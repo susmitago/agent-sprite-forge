@@ -20,15 +20,20 @@ from urllib.parse import unquote
 SKIP = {".git", ".tmp", "outputs", "__pycache__", ".pytest_cache", "venv", ".venv",
         ".agents", ".forge", "node_modules", "handoff"}
 
-MD_LINK = re.compile(r"!?\[(?:[^\]\[]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
-HTML_ATTR = re.compile(r"\b(?:src|href|srcset)\s*=\s*\"([^\"]+)\"")
+# The target may hold spaces inside <...>, and one level of parentheses otherwise.
+MD_LINK = re.compile(r"!?\[(?:[^\]\[]|\[[^\]]*\])*\]\(\s*(?:<([^<>\n]+)>|((?:[^()\s<>]|\([^()\s]*\))+))"
+                     r"(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)")
+HTML_ATTR = re.compile(r"\b(src|href|srcset)\s*=\s*(?:\"([^\"]+)\"|'([^']+)')")
 REF_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)", re.M)
-FENCE = re.compile(r"^(```|~~~).*?^\1", re.M | re.S)
+# A fence closes with at least as many of the same characters as it opened with, or at the end of the file.
+FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]*\1[`~]*[ \t]*$|\Z)", re.M | re.S)
+HEADING_LINK = re.compile(r"!?\[([^\]\[]*)\]\([^)]*\)")
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$", re.M)
 
 
 def slug(text: str) -> str:
+    text = HEADING_LINK.sub(r"\1", text)
     text = re.sub(r"<[^>]+>", "", text).replace("`", "").strip().lower()
     out = []
     for ch in text:
@@ -60,6 +65,16 @@ def md_files(root: Path):
         yield p
 
 
+def link_targets(text: str) -> list[str]:
+    """Every link target in the Markdown text, in no particular order."""
+    targets = [bracketed or plain for bracketed, plain in MD_LINK.findall(text)] + REF_DEF.findall(text)
+    for name, double, single in HTML_ATTR.findall(text):
+        value = double or single
+        # Only srcset is a list: "a.png 1x, b.png 2x". A comma elsewhere belongs to the path.
+        targets += [part.split()[0] for part in value.split(",") if part.strip()] if name == "srcset" else [value]
+    return [target.strip() for target in targets]
+
+
 def check(root: Path, files=None) -> list[tuple[Path, str, str]]:
     """Return (doc, target, reason) for every broken local link."""
     root = Path(root).resolve()
@@ -68,22 +83,19 @@ def check(root: Path, files=None) -> list[tuple[Path, str, str]]:
     for doc in (files if files is not None else md_files(root)):
         text = FENCE.sub("", doc.read_text(encoding="utf-8", errors="replace"))
         text = INLINE_CODE.sub("", text)
-        targets = MD_LINK.findall(text) + HTML_ATTR.findall(text) + REF_DEF.findall(text)
-        for target in targets:
-            for t in target.split(","):  # srcset
-                t = t.strip().split(" ")[0]
-                if not t or "://" in t or t.startswith(("mailto:", "data:", "{", "$")):
-                    continue
-                path_part, _, frag = t.partition("#")
-                dest = doc if not path_part else (doc.parent / unquote(path_part))
-                if not dest.exists():
-                    broken.append((doc, t, "missing file"))
-                    continue
-                if frag and dest.suffix == ".md":
-                    if dest not in cache:
-                        cache[dest] = anchors(dest)
-                    if frag not in cache[dest]:
-                        broken.append((doc, t, "missing anchor"))
+        for t in link_targets(text):
+            if not t or "://" in t or t.startswith(("mailto:", "data:", "{", "$")):
+                continue
+            path_part, _, frag = t.partition("#")
+            dest = doc if not path_part else (doc.parent / unquote(path_part))
+            if not dest.exists():
+                broken.append((doc, t, "missing file"))
+                continue
+            if frag and dest.suffix == ".md":
+                if dest not in cache:
+                    cache[dest] = anchors(dest)
+                if frag not in cache[dest]:
+                    broken.append((doc, t, "missing anchor"))
     return broken
 
 
